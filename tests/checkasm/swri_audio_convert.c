@@ -72,9 +72,8 @@ static void check_s16(AudioConvert *ac,
     const int planes = in_planar && out_planar ? channels : 1;
     const int samples_per_frame = in_planar || out_planar ? 1 : channels;
     const int step = ARCH_AARCH64 || ARCH_ARM ? 8 : 16;
-    // ARM and AArch64 NEON can differ from the scalar rounding by one unit.
-    const int tolerance = (ARCH_ARM || ARCH_AARCH64) && HAVE_NEON &&
-                          (av_get_cpu_flags() & AV_CPU_FLAG_NEON);
+    // ARM32 NEON can differ from the scalar rounding by one unit.
+    const int tolerance = ARCH_ARM && HAVE_NEON && (av_get_cpu_flags() & AV_CPU_FLAG_NEON);
     simd_func_type *simd = ac->simd_f;
     AudioData in = { .ch_count = channels, .bps = sizeof(float), .planar = in_planar };
     AudioData ref = { .ch_count = channels, .bps = sizeof(int16_t), .planar = out_planar };
