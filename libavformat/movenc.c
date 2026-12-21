@@ -5092,6 +5092,7 @@ static int mov_write_tmpo_tag(AVIOContext *pb, AVFormatContext *s)
 /* 3GPP TS 26.244 */
 static int mov_write_loci_tag(AVFormatContext *s, AVIOContext *pb)
 {
+    MOVMuxContext *mov = s->priv_data;
     int lang;
     int64_t pos = avio_tell(pb);
     double latitude, longitude, altitude = 0;
@@ -5100,6 +5101,8 @@ static int mov_write_loci_tag(AVFormatContext *s, AVIOContext *pb)
     const char *ptr, *place = "";
     int n = 0;
     static const char *astronomical_body = "earth";
+    if (!t && (mov->mode & MODE_3GP || !(mov->flags & FF_MOV_FLAG_USE_MDTA)))
+        t = av_dict_get(s->metadata, "com.apple.quicktime.location.ISO6709", NULL, 0);
     if (!t)
         return 0;
 
@@ -5112,6 +5115,7 @@ static int mov_write_loci_tag(AVFormatContext *s, AVIOContext *pb)
     /* If no altitude was present, the default 0 should be fine */
     if (av_sscanf(ptr, "%lf%n", &altitude, &n) == 1)
         ptr += n;
+    av_strstart(ptr, "CRSWGS_84", &ptr);
     if (*ptr == '/')
         place = ptr + 1;
     if (!mov_valid_utf8(place))
@@ -5275,6 +5279,35 @@ static int mov_write_mdta_hdlr_tag(AVIOContext *pb, MOVMuxContext *mov,
     return 33;
 }
 
+static const AVDictionaryEntry *mov_next_mdta(const MOVMuxContext *mov, const AVFormatContext *s,
+                                              const AVDictionaryEntry *t)
+{
+    return av_dict_get(s->metadata, mov->flags & FF_MOV_FLAG_USE_MDTA ? "" : "com.apple.quicktime.",
+                       t, AV_DICT_MATCH_CASE | AV_DICT_IGNORE_SUFFIX);
+}
+
+/* A generic tag takes precedence over the equivalent QuickTime key,
+ * unless both are written. */
+static const char *mov_mdta_value(const AVFormatContext *s, const AVDictionaryEntry *t)
+{
+    const MOVMuxContext *mov = s->priv_data;
+    const AVDictionaryEntry *generic;
+    const char *key;
+
+    if ((mov->flags & FF_MOV_FLAG_USE_MDTA) || !av_strstart(t->key, "com.apple.quicktime.", &key))
+        return t->value;
+    if (!strcmp(key, "creationdate"))
+        key = "date";
+    else if (!strcmp(key, "location.ISO6709"))
+        key = "location";
+    else if (!av_match_name(key, "album,artist,author,comment,copyright,description,"
+                                 "director,genre,information,keywords,make,model,"
+                                 "producer,publisher,software,title,year"))
+        return t->value;
+    generic = av_dict_get(s->metadata, key, NULL, 0);
+    return generic ? generic->value : t->value;
+}
+
 static int mov_write_mdta_keys_tag(AVIOContext *pb, MOVMuxContext *mov,
                                    AVFormatContext *s)
 {
@@ -5289,7 +5322,7 @@ static int mov_write_mdta_keys_tag(AVIOContext *pb, MOVMuxContext *mov,
     entry_pos = avio_tell(pb);
     avio_wb32(pb, 0); /* entry count */
 
-    while (t = av_dict_iterate(s->metadata, t)) {
+    while (t = mov_next_mdta(mov, s, t)) {
         size_t key_len = strlen(t->key);
         avio_wb32(pb, key_len + 8);
         ffio_wfourcc(pb, "mdta");
@@ -5368,11 +5401,11 @@ static int mov_write_mdta_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
     avio_wb32(pb, 0); /* size */
     ffio_wfourcc(pb, "ilst");
 
-    while (t = av_dict_iterate(s->metadata, t)) {
+    while (t = mov_next_mdta(mov, s, t)) {
         int64_t entry_pos = avio_tell(pb);
         avio_wb32(pb, 0); /* size */
         avio_wb32(pb, count); /* key */
-        mov_write_mdta_data_tag(pb, t->key, t->value);
+        mov_write_mdta_data_tag(pb, t->key, mov_mdta_value(s, t));
         update_size(pb, entry_pos);
         count += 1;
     }
@@ -5387,8 +5420,9 @@ static int mov_write_meta_tag(AVIOContext *pb, MOVMuxContext *mov,
     int64_t pos = avio_tell(pb);
     avio_wb32(pb, 0); /* size */
     ffio_wfourcc(pb, "meta");
-    avio_wb32(pb, 0);
-    if (mov->flags & FF_MOV_FLAG_USE_MDTA) {
+    if (mov->mode != MODE_MOV) /* not a full box in QuickTime */
+        avio_wb32(pb, 0);
+    if (mov->mode == MODE_MOV || (mov->flags & FF_MOV_FLAG_USE_MDTA)) {
         mov_write_mdta_hdlr_tag(pb, mov, s);
         mov_write_mdta_keys_tag(pb, mov, s);
         mov_write_mdta_ilst_tag(pb, mov, s);
@@ -5416,18 +5450,20 @@ static int mov_write_meta_tag(AVIOContext *pb, MOVMuxContext *mov,
 static int mov_write_raw_metadata_tag(AVFormatContext *s, AVIOContext *pb,
                                       const char *name, const char *key)
 {
-    int len;
+    size_t len;
+    const char *value;
     AVDictionaryEntry *t;
 
     if (!(t = av_dict_get(s->metadata, key, NULL, 0)))
         return 0;
 
-    len = strlen(t->value);
-    if (len > 0) {
+    value = mov_mdta_value(s, t);
+    len   = strlen(value);
+    if (len > 0 && len <= INT_MAX - 8) {
         int size = len + 8;
         avio_wb32(pb, size);
         ffio_wfourcc(pb, name);
-        avio_write(pb, t->value, len);
+        avio_write(pb, value, len);
         return size;
     }
     return 0;
@@ -5513,9 +5549,12 @@ static int mov_write_udta_tag(AVIOContext *pb, MOVMuxContext *mov,
         mov_write_string_metadata(s, pb_buf, "\251key", "keywords",    0);
         mov_write_raw_metadata_tag(s, pb_buf, "XMP_", "xmp");
     } else {
-        /* iTunes meta data */
-        mov_write_meta_tag(pb_buf, mov, s);
+        /* iTunes meta data; mov writes its metadata in moov/meta */
+        if (mov->mode != MODE_MOV)
+            mov_write_meta_tag(pb_buf, mov, s);
         mov_write_loci_tag(s, pb_buf);
+        if (mov->mode == MODE_MP4)
+            mov_write_raw_metadata_tag(s, pb_buf, "date", "com.apple.quicktime.creationdate");
     }
 
     if (s->nb_chapters && !(mov->flags & FF_MOV_FLAG_DISABLE_CHPL))
@@ -5965,6 +6004,8 @@ static int mov_write_moov_tag(AVIOContext *pb, MOVMuxContext *mov,
         !(mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED && mov->moov_written))
         mov_write_mvex_tag(pb, mov); /* QuickTime requires trak to precede this */
 
+    if (mov->mode == MODE_MOV && mov_next_mdta(mov, s, NULL))
+        mov_write_meta_tag(pb, mov, s);
     if (mov->mode == MODE_PSP)
         mov_write_uuidusmt_tag(pb, s);
     else if (mov->mode != MODE_AVIF) {
