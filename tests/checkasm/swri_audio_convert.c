@@ -26,8 +26,8 @@
 #include "libavutil/mem_internal.h"
 #include "libswresample/audioconvert.h"
 
-// A second AArch64 stereo iteration needs 40 frames, or 48 through the dispatcher.
-// Include a scalar tail and leave space for the unaligned cases.
+// Cover several SIMD iterations and a scalar tail.
+// Leave space for the unaligned cases.
 #define MAX_SAMPLES 49
 #define STRIDE FFALIGN(MAX_SAMPLES + 1, 16)
 
